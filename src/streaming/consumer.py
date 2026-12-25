@@ -1,7 +1,8 @@
 """
 Phase 4 real-time fraud-detection consumer.
 
-Consumes transactions from the ``transactions`` Kafka topic, scores each one
+Consumes transactions from the ``transactions`` topic (Redpanda/Kafka by
+default, or a Telegraph broker with ``--backend telegraph``), scores each one
 with **two complementary signals**, combines them, and publishes high-risk
 transactions to the ``fraud_alerts`` topic.
 
@@ -36,18 +37,23 @@ import redis
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from kafka import KafkaConsumer, KafkaProducer
-from kafka.errors import NoBrokersAvailable
 
 from src.models.autoencoder import build_autoencoder
 from src.models.gnn_model import build_model
+from src.streaming.transport import (
+    BACKENDS,
+    build_consumer,
+    build_producer,
+    default_bootstrap,
+    ensure_topics,
+)
 
 # ----------------------------------------------------------------------------
 # Defaults — all overridable via CLI.
 # ----------------------------------------------------------------------------
 TRANSACTIONS_TOPIC = "transactions"
 ALERTS_TOPIC = "fraud_alerts"
-DEFAULT_BOOTSTRAP = "localhost:19092"
+DEFAULT_BOOTSTRAP = default_bootstrap("kafka")
 DEFAULT_REDIS = ("localhost", 6379, 0)
 DEFAULT_EMB_DIM = 64
 DEFAULT_ALERT_THRESHOLD = 0.5
@@ -208,6 +214,7 @@ class EmbeddingCache:
 # ---------------------------------------------------------------------------
 def run(
     bootstrap: str,
+    backend: str,
     redis_host: str, redis_port: int, redis_db: int,
     ae_model_path: Path, threshold_path: Path, scaler_path: Path,
     feature_cols_path: Path, gnn_model_path: Path,
@@ -245,9 +252,10 @@ def run(
     cache.client.ping()
     print("[consumer] Redis OK")
 
-    # ---- Kafka ----
-    consumer = _build_kafka_consumer(bootstrap, TRANSACTIONS_TOPIC)
-    producer = _build_kafka_producer(bootstrap)
+    # ---- Stream ----
+    ensure_topics(backend, bootstrap, [ALERTS_TOPIC])
+    consumer = _build_consumer(backend, bootstrap, TRANSACTIONS_TOPIC)
+    producer = _build_producer(backend, bootstrap)
 
     # ---- Stats ----
     n = 0
@@ -256,7 +264,7 @@ def run(
     false_pos = 0      # flagged & isFraud==0
     false_neg = 0      # not flagged & isFraud==1
     t0 = time.time()
-    print(f"[consumer] consuming '{TRANSACTIONS_TOPIC}' -> alert if "
+    print(f"[consumer] consuming '{TRANSACTIONS_TOPIC}' ({backend}) -> alert if "
           f"fraud_probability >= {alert_threshold} "
           f"(w_ae={ae_weight}, w_gnn={gnn_weight})")
 
@@ -348,50 +356,56 @@ def run(
 
 
 # ---------------------------------------------------------------------------
-# Kafka helpers
+# Broker helpers
 # ---------------------------------------------------------------------------
-def _build_kafka_consumer(bootstrap: str, topic: str) -> KafkaConsumer:
+def _build_consumer(backend: str, bootstrap: str, topic: str):
     last_err: Exception | None = None
     for attempt in range(10):
         try:
-            return KafkaConsumer(
-                topic,
-                bootstrap_servers=bootstrap,
+            return build_consumer(
+                backend,
+                [topic],
+                bootstrap,
+                group_id="fraud-detector",
                 auto_offset_reset="earliest",
                 enable_auto_commit=True,
-                group_id="fraud-detector",
                 value_deserializer=lambda b: json.loads(b.decode("utf-8")),
                 key_deserializer=lambda b: b.decode("utf-8") if b else None,
                 consumer_timeout_ms=60000,
                 fetch_min_bytes=1,
             )
-        except NoBrokersAvailable as e:
+        except Exception as e:
             last_err = e
             print(f"[consumer] broker not ready (attempt {attempt + 1}/10)")
             time.sleep(2)
-    raise RuntimeError(f"Could not connect to Kafka: {last_err}")
+    raise RuntimeError(f"Could not connect to {backend}: {last_err}")
 
 
-def _build_kafka_producer(bootstrap: str) -> KafkaProducer:
+def _build_producer(backend: str, bootstrap: str):
+    last_err: Exception | None = None
     for attempt in range(10):
         try:
-            return KafkaProducer(
-                bootstrap_servers=bootstrap,
+            return build_producer(
+                backend,
+                bootstrap,
                 value_serializer=lambda v: json.dumps(v).encode("utf-8"),
                 acks="all",
                 retries=5,
                 linger_ms=5,
             )
-        except NoBrokersAvailable as e:
-            if attempt == 9:
-                raise
+        except Exception as e:
+            last_err = e
             print(f"[producer] broker not ready (attempt {attempt + 1}/10)")
             time.sleep(2)
+    raise RuntimeError(f"Could not connect to {backend}: {last_err}")
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description="Run the fraud-detection consumer.")
-    p.add_argument("--bootstrap", type=str, default=DEFAULT_BOOTSTRAP)
+    p.add_argument("--backend", type=str, default="kafka", choices=BACKENDS,
+                   help="kafka = Redpanda via kafka-python; telegraph = Telegraph broker.")
+    p.add_argument("--bootstrap", type=str, default=None,
+                   help="Broker address (defaults to the backend's local port).")
     p.add_argument("--redis-host", type=str, default=DEFAULT_REDIS[0])
     p.add_argument("--redis-port", type=int, default=DEFAULT_REDIS[1])
     p.add_argument("--redis-db", type=int, default=DEFAULT_REDIS[2])
@@ -417,7 +431,8 @@ if __name__ == "__main__":
     args = p.parse_args()
 
     run(
-        bootstrap=args.bootstrap,
+        bootstrap=args.bootstrap or default_bootstrap(args.backend),
+        backend=args.backend,
         redis_host=args.redis_host, redis_port=args.redis_port,
         redis_db=args.redis_db,
         ae_model_path=args.ae_model, threshold_path=args.threshold,

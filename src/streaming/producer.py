@@ -1,8 +1,10 @@
 """
-Phase 4 Kafka producer.
+Phase 4 stream producer.
 
-Streams the PaySim test transactions one-by-one to the ``transactions`` Kafka
-topic, adding a small random delay to simulate real-time arrival. Each message
+Streams the PaySim test transactions one-by-one to the ``transactions`` topic
+(on Redpanda/Kafka by default, or on a Telegraph broker with
+``--backend telegraph``), adding a small random delay to simulate real-time
+arrival. Each message
 is a JSON payload mirroring a raw transaction plus the integer node ids from
 Phase 1 (so the consumer can look up GNN embeddings without recomputing them).
 
@@ -21,24 +23,31 @@ import time
 from pathlib import Path
 
 import pandas as pd
-from kafka import KafkaProducer
-from kafka.errors import NoBrokersAvailable
+
+from src.streaming.transport import (
+    BACKENDS,
+    build_producer,
+    default_bootstrap,
+    ensure_topics,
+)
 
 TRANSACTIONS_TOPIC = "transactions"
-DEFAULT_BOOTSTRAP = "localhost:19092"
+DEFAULT_BOOTSTRAP = default_bootstrap("kafka")
 
 
 def _project_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
-def _build_producer(bootstrap: str) -> KafkaProducer:
-    """Connect to Redpanda/Kafka, retrying briefly while the broker comes up."""
+def _build_producer(backend: str, bootstrap: str, topic: str):
+    """Connect to the broker, retrying briefly while it comes up."""
     last_err: Exception | None = None
     for attempt in range(10):
         try:
-            return KafkaProducer(
-                bootstrap_servers=bootstrap,
+            ensure_topics(backend, bootstrap, [topic])
+            return build_producer(
+                backend,
+                bootstrap,
                 value_serializer=lambda v: json.dumps(v).encode("utf-8"),
                 key_serializer=lambda k: str(k).encode("utf-8") if k is not None else None,
                 acks="all",
@@ -47,11 +56,11 @@ def _build_producer(bootstrap: str) -> KafkaProducer:
                 buffer_memory=32 * 1024 * 1024,
                 max_block_ms=10000,
             )
-        except NoBrokersAvailable as e:
+        except Exception as e:
             last_err = e
             print(f"[producer] broker not ready (attempt {attempt + 1}/10), retrying...")
             time.sleep(2)
-    raise RuntimeError(f"Could not connect to Kafka at {bootstrap}: {last_err}")
+    raise RuntimeError(f"Could not connect to {backend} at {bootstrap}: {last_err}")
 
 
 def stream(
@@ -62,14 +71,15 @@ def stream(
     delay: float,
     no_delay: bool,
     seed: int,
+    backend: str = "kafka",
 ) -> int:
     print(f"[producer] loading {meta_path.name} ...")
     df = pd.read_parquet(meta_path)
     if max_rows is not None:
         df = df.head(max_rows)
-    print(f"[producer] {len(df):,} rows queued -> topic '{topic}' @ {bootstrap}")
+    print(f"[producer] {len(df):,} rows queued -> topic '{topic}' @ {bootstrap} ({backend})")
 
-    producer = _build_producer(bootstrap)
+    producer = _build_producer(backend, bootstrap, topic)
     rng = random.Random(seed)
 
     sent = 0
@@ -123,10 +133,13 @@ def stream(
 
 
 if __name__ == "__main__":
-    p = argparse.ArgumentParser(description="Stream PaySim transactions to Kafka.")
+    p = argparse.ArgumentParser(description="Stream PaySim transactions to the broker.")
     p.add_argument("--meta-path", type=Path,
                    default=_project_root() / "data" / "processed" / "test_meta.parquet")
-    p.add_argument("--bootstrap", type=str, default=DEFAULT_BOOTSTRAP)
+    p.add_argument("--backend", type=str, default="kafka", choices=BACKENDS,
+                   help="kafka = Redpanda via kafka-python; telegraph = Telegraph broker.")
+    p.add_argument("--bootstrap", type=str, default=None,
+                   help="Broker address (defaults to the backend's local port).")
     p.add_argument("--topic", type=str, default=TRANSACTIONS_TOPIC)
     p.add_argument("--max-rows", type=int, default=None,
                    help="Stream only the first N rows (smoke testing).")
@@ -137,7 +150,9 @@ if __name__ == "__main__":
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args()
     stream(
-        meta_path=args.meta_path, bootstrap=args.bootstrap, topic=args.topic,
+        meta_path=args.meta_path,
+        bootstrap=args.bootstrap or default_bootstrap(args.backend),
+        topic=args.topic,
         max_rows=args.max_rows, delay=args.delay, no_delay=args.no_delay,
-        seed=args.seed,
+        seed=args.seed, backend=args.backend,
     )

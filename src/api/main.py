@@ -7,7 +7,7 @@ Exposes three endpoints:
       Accept a single transaction as JSON, score it in real-time with the
       Autoencoder + GNN (via Redis), and return the combined fraud probability
       with a flag decision. Also publishes the result to the ``transactions``
-      Kafka topic for the streaming pipeline.
+      topic for the streaming pipeline.
 
   GET  /user/{user_id}/risk
       Return a user's GNN risk profile: their embedding norm, whether they sit
@@ -28,6 +28,7 @@ Start with::
 from __future__ import annotations
 
 import json
+import os
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -39,11 +40,17 @@ import numpy as np
 import redis
 import torch
 from fastapi import FastAPI, HTTPException
-from kafka import KafkaProducer
 from pydantic import BaseModel, Field
 
 from src.models.autoencoder import build_autoencoder
 from src.streaming.consumer import EmbeddingRiskHead, EmbeddingCache, _extract_features
+from src.streaming.transport import (
+    BACKENDS,
+    build_producer,
+    check_backend,
+    default_bootstrap,
+    ensure_topics,
+)
 
 # ---------------------------------------------------------------------------
 # Config
@@ -51,7 +58,9 @@ from src.streaming.consumer import EmbeddingRiskHead, EmbeddingCache, _extract_f
 _project_root = Path(__file__).resolve().parents[2]
 DATA_DIR = _project_root / "data" / "processed"
 
-KAFKA_BOOTSTRAP = "localhost:19092"
+# Stream transport: FINOMALY_BACKEND=kafka (Redpanda) or telegraph.
+STREAM_BACKEND = check_backend(os.environ.get("FINOMALY_BACKEND", "kafka"))
+STREAM_BOOTSTRAP = os.environ.get("FINOMALY_BOOTSTRAP") or default_bootstrap(STREAM_BACKEND)
 TRANSACTIONS_TOPIC = "transactions"
 REDIS_HOST, REDIS_PORT, REDIS_DB = "localhost", 6379, 0
 ALERT_THRESHOLD = 0.5
@@ -75,7 +84,7 @@ ae_val_stats: dict = {}
 scaler: Any = None
 risk_head: Any = None
 cache: EmbeddingCache | None = None
-kafka_producer: KafkaProducer | None = None
+stream_producer: object | None = None
 device: torch.device = torch.device("cpu")
 
 # ---------------------------------------------------------------------------
@@ -298,7 +307,7 @@ _node_id_map: dict[str, int] | None = None
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global ae_model, ae_threshold, ae_val_stats, scaler, risk_head
-    global cache, kafka_producer, device, _node_id_map
+    global cache, stream_producer, device, _node_id_map
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[api] device={device}")
@@ -344,26 +353,28 @@ async def lifespan(app: FastAPI):
     cache = EmbeddingCache(REDIS_HOST, REDIS_PORT, REDIS_DB, emb_dim=EMB_DIM)
     cache.client.ping()
 
-    # Kafka producer (optional — still produces to streaming topic).
-    print(f"[api] connecting to Kafka {KAFKA_BOOTSTRAP} ...")
+    # Stream producer (optional — still produces to the streaming topic).
+    print(f"[api] connecting to {STREAM_BACKEND} at {STREAM_BOOTSTRAP} ...")
     try:
-        kafka_producer = KafkaProducer(
-            bootstrap_servers=KAFKA_BOOTSTRAP,
+        ensure_topics(STREAM_BACKEND, STREAM_BOOTSTRAP, [TRANSACTIONS_TOPIC])
+        stream_producer = build_producer(
+            STREAM_BACKEND,
+            STREAM_BOOTSTRAP,
             value_serializer=lambda v: json.dumps(v).encode("utf-8"),
             acks="all",
             retries=5,
             linger_ms=5,
         )
-        print("[api] Kafka producer ready")
+        print(f"[api] {STREAM_BACKEND} producer ready")
     except Exception as e:
-        print(f"[api] WARNING: Kafka not available ({e}) — /predict will still score but won't publish")
-        kafka_producer = None
+        print(f"[api] WARNING: {STREAM_BACKEND} not available ({e}) — /predict will still score but won't publish")
+        stream_producer = None
 
     print("[api] ready — docs at http://localhost:8000/docs")
     yield
 
-    if kafka_producer is not None:
-        kafka_producer.close()
+    if stream_producer is not None:
+        stream_producer.close()
 
 
 # ---------------------------------------------------------------------------
@@ -391,20 +402,20 @@ def predict(tx: TransactionIn):
 
     Runs the Autoencoder (reconstruction error vs 95th-pct threshold) and the
     GNN branch (sender/receiver embeddings from Redis → risk head) and returns
-    the blended fraud probability. Also publishes to the ``transactions`` Kafka
+    the blended fraud probability. Also publishes to the ``transactions``
     topic for the streaming consumer pipeline.
     """
     tx_id = str(uuid.uuid4())
     result = _score_transaction(tx)
 
-    # Publish to Kafka for the streaming pipeline.
-    if kafka_producer is not None:
+    # Publish to the broker for the streaming pipeline.
+    if stream_producer is not None:
         payload = tx.model_dump()
         payload["orig_node_id"] = result["orig_node_id"]
         payload["dest_node_id"] = result["dest_node_id"]
         payload["isFraud"] = -1  # unknown — no ground truth in API path
         payload["transaction_id"] = tx_id
-        kafka_producer.send(TRANSACTIONS_TOPIC, value=payload)
+        stream_producer.send(TRANSACTIONS_TOPIC, value=payload)
 
     # Store for /explain.
     stored = {

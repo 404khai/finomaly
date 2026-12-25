@@ -37,6 +37,12 @@ from src.streaming.consumer import (
     EmbeddingRiskHead,
     _extract_features,
 )
+from src.streaming.transport import (
+    BACKENDS,
+    build_producer,
+    default_bootstrap,
+    ensure_topics,
+)
 
 DATA_DIR = Path(__file__).resolve().parents[2] / "data" / "processed"
 EMB_DIM = 64
@@ -135,9 +141,9 @@ def _score_one(tx, ae, scaler, threshold, risk_head, cache, device) -> float:
 
 
 # ---------------------------------------------------------------------------
-# End-to-end Kafka pipeline latency (ingest -> alert)
+# End-to-end pipeline latency (ingest -> alert)
 # ---------------------------------------------------------------------------
-def benchmark_pipeline(n_tx: int, bootstrap: str, timeout_s: float) -> dict:
+def benchmark_pipeline(n_tx: int, backend: str, bootstrap: str, timeout_s: float) -> dict:
     """Publish transactions tagged with an embed monotonic timestamp and time
     how long each one takes to be scored by the consumer.
 
@@ -145,12 +151,14 @@ def benchmark_pipeline(n_tx: int, bootstrap: str, timeout_s: float) -> dict:
     measure the *producer round-trip* (publish latency) and the *consumer
     per-tx processing latency* separately and add them. These are the two
     components of end-to-end latency for our architecture.
-    """
-    import pandas as pd
-    from kafka import KafkaProducer
 
-    producer = KafkaProducer(
-        bootstrap_servers=bootstrap,
+    The producer round-trip is an ``acks=all`` publish on either backend:
+    Redpanda via kafka-python, or a Telegraph broker via our client.
+    """
+    ensure_topics(backend, bootstrap, ["transactions"])
+    producer = build_producer(
+        backend,
+        bootstrap,
         value_serializer=lambda v: json.dumps(v).encode("utf-8"),
         acks="all",
         linger_ms=0,
@@ -193,7 +201,7 @@ def benchmark_pipeline(n_tx: int, bootstrap: str, timeout_s: float) -> dict:
     e2e = [p + in_proc["median_ms"] for p in pub_latencies]
     e2e_sorted = sorted(e2e)
     return {
-        "path": "end-to-end (Kafka publish + consumer score)",
+        "path": f"end-to-end ({backend} publish + consumer score)",
         "n_messages": n_tx,
         "publish_mean_ms": statistics.mean(pub_latencies),
         "publish_median_ms": statistics.median(pub_latencies),
@@ -212,9 +220,12 @@ def main() -> None:
     p = argparse.ArgumentParser(description="Phase 6 latency benchmark.")
     p.add_argument("--n-tx", type=int, default=1000,
                    help="Number of transactions for the pipeline benchmark.")
-    p.add_argument("--bootstrap", type=str, default="localhost:19092")
-    p.add_argument("--no-kafka", action="store_true",
-                   help="Skip the Kafka producer benchmark; do in-process only.")
+    p.add_argument("--backend", type=str, default="kafka", choices=BACKENDS,
+                   help="kafka = Redpanda via kafka-python; telegraph = Telegraph broker.")
+    p.add_argument("--bootstrap", type=str, default=None,
+                   help="Broker address (defaults to the backend's local port).")
+    p.add_argument("--no-kafka", "--no-pipeline", dest="no_kafka", action="store_true",
+                   help="Skip the broker producer benchmark; do in-process only.")
     p.add_argument("--n-warmup", type=int, default=100)
     p.add_argument("--n-measure", type=int, default=2000)
     p.add_argument("--out", type=Path,
@@ -234,9 +245,14 @@ def main() -> None:
 
     if not args.no_kafka:
         print("\n" + "=" * 60)
-        print("[2/2] End-to-end Kafka pipeline latency")
+        print(f"[2/2] End-to-end pipeline latency ({args.backend})")
         print("=" * 60)
-        pipeline = benchmark_pipeline(args.n_tx, args.bootstrap, timeout_s=30.0)
+        pipeline = benchmark_pipeline(
+            args.n_tx,
+            args.backend,
+            args.bootstrap or default_bootstrap(args.backend),
+            timeout_s=30.0,
+        )
         print(json.dumps(pipeline, indent=2))
         results["pipeline"] = pipeline
 

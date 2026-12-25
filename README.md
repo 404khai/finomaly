@@ -100,6 +100,57 @@ python -m src.evaluation.ablation_study              # Phase 6
 
 ---
 
+### Streaming backend: Redpanda or Telegraph
+
+The transaction pipeline reaches the broker through `src/streaming/transport.py`,
+so `transactions` → `fraud_alerts` can run on either Redpanda (the default,
+via `kafka-python`) or a [Telegraph](https://github.com/404khai/telegraph) broker.
+Telegraph has its own binary wire protocol, so `src/streaming/telegraph.py` carries
+a small standard-library client for the request types finomaly uses — there is no
+Kafka wire compatibility, and no extra dependency.
+
+```bash
+# 1. Build and start a single-node Telegraph broker (from a telegraph checkout)
+go build -o /tmp/telegraph ./cmd/telegraph
+/tmp/telegraph --listen 127.0.0.1:7171 --data-dir /tmp/telegraph-data &
+
+# 2. Run the pipeline on it — topics are created on first use
+python -m src.streaming.producer --backend telegraph
+python -m src.streaming.consumer --backend telegraph
+
+# 3. API and latency benchmark
+FINOMALY_BACKEND=telegraph uvicorn src.api.main:app --port 8000
+python -m src.evaluation.latency_benchmark --backend telegraph
+```
+
+What differs from the Redpanda path:
+
+- **No Kafka tools.** `rpk`, Redpanda Console and any Kafka client cannot talk to
+  Telegraph; inspect topics with `telegraphctl` or the broker's metrics.
+- **Topics are created explicitly.** Redpanda runs with auto-create on; the
+  Telegraph path issues `CREATE_TOPIC` (one partition) from `ensure_topics`.
+- **Partitioning is client-side.** Telegraph takes an explicit partition index;
+  the client hashes the key with FNV-1a 32 (same as Telegraph's Go SDK), so
+  same-sender transactions still hash to one partition.
+- **At-least-once, explicitly.** The Telegraph consumer commits the offset of
+  each delivered record when it fetches the next one (`COMMIT_OFFSETS`). A crash
+  between publishing an alert and that commit repeats the transaction and the
+  alert; alert consumers should dedupe.
+- **Loopback plaintext only.** The Python client does not send `AUTHENTICATE`,
+  which matches the single-host development setup.
+
+Redis, the FastAPI layer and the model artifacts are unchanged: Telegraph is a
+partitioned log, not a key-value cache or an HTTP API.
+
+Tests:
+
+```bash
+python -m unittest discover -s tests -v                          # in-process fake broker
+TELEGRAPH_ADDR=127.0.0.1:7171 python -m unittest tests.test_telegraph_integration -v   # real broker
+```
+
+---
+
 ## Performance
 
 ### Latency (target: < 50 ms/tx) ✅
@@ -163,10 +214,11 @@ finomaly/
 ├── src/
 │   ├── data_engineering/         # prepare_data.py, build_graph.py
 │   ├── models/                   # autoencoder, gnn_model, train_*, risk_head
-│   ├── streaming/                # producer.py, consumer.py
+│   ├── streaming/                # producer.py, consumer.py, transport.py, telegraph.py
 │   ├── api/                      # FastAPI main.py
 │   └── evaluation/               # latency, model metrics, ablation
 ├── scripts/                      # start_services.sh, cache_embeddings.py
+├── tests/                        # Telegraph client tests (fake broker + real-broker suite)
 └── data/                         # raw/ + processed/ (gitignored artifacts)
 ```
 
@@ -174,8 +226,8 @@ finomaly/
 
 ## Tech stack
 
-Python · PyTorch · PyTorch Geometric · Kafka (Redpanda) · Redis · FastAPI ·
-Docker · scikit-learn · NetworkX
+Python · PyTorch · PyTorch Geometric · Kafka (Redpanda) or Telegraph · Redis ·
+FastAPI · Docker · scikit-learn · NetworkX
 
 ---
 
